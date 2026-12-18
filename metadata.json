@@ -1,0 +1,6 @@
+{
+  "name": "DocMind",
+  "description": "I.A do T.I Rede Economia — Tire suas dúvidas sobre os aplicativos Solidcon.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

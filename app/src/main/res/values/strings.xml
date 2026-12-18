@@ -1,0 +1,18 @@
+<resources>
+    <string name="app_name">DocMind</string>
+    <string name="chat_placeholder">Digite sua dúvida…</string>
+    <string name="cd_send_message">Enviar mensagem</string>
+    <string name="cd_stop_generation">Parar resposta</string>
+    <string name="cd_new_chat">Nova conversa</string>
+    <string name="cd_back_to_apps">Trocar de aplicativo</string>
+    <string name="cd_switch_ai_model">Trocar modelo de IA</string>
+    <string name="cd_sign_out">Sair da conta</string>
+    <string name="cd_robot_avatar">Avatar do assistente</string>
+    <string name="login_status_ready">Assistente online</string>
+    <string name="login_subtitle">Tire suas dúvidas sobre os aplicativos Solidcon.</string>
+    <string name="login_google_button">Entrar com Google</string>
+    <string name="login_footer_note">Acesso simples e seguro para iniciar o atendimento.</string>
+    <string name="selector_title">Sobre qual sistema você quer saber?</string>
+    <string name="selector_subtitle">Tire suas dúvidas sobre os aplicativos Solidcon. Escolha um módulo para começar.</string>
+    <string name="badge_reinforced_kb">Base de conhecimento reforçado.</string>
+</resources>

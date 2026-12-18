@@ -1,0 +1,194 @@
+{
+  "entities": {
+    "ProgramEntry": {
+      "title": "ProgramEntry",
+      "description": "A software program or system taught to DocMind with strict domain isolation.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Owner Firebase Auth UID."
+        },
+        "name": {
+          "type": "string",
+          "description": "Display name of the taught program (1-100 chars)."
+        },
+        "description": {
+          "type": "string",
+          "description": "Short summary of the program purpose (0-400 chars)."
+        },
+        "scopeNotice": {
+          "type": "string",
+          "description": "Optional extra scope boundary instructions (0-400 chars)."
+        },
+        "active": {
+          "type": "boolean",
+          "description": "Whether this program is enabled in the active chat scope."
+        },
+        "moduleCount": {
+          "type": "integer",
+          "description": "Cached number of documentation modules belonging to this program."
+        },
+        "totalChars": {
+          "type": "integer",
+          "description": "Cached total character count across all modules of this program."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp set via FieldValue.serverTimestamp() on creation."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp set via FieldValue.serverTimestamp() on creation and update."
+        }
+      },
+      "required": [
+        "userId",
+        "name",
+        "description",
+        "scopeNotice",
+        "active",
+        "moduleCount",
+        "totalChars",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ProgramModule": {
+      "title": "ProgramModule",
+      "description": "A documentation section, manual chapter, rulebook, or FAQ belonging to a ProgramEntry.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Owner Firebase Auth UID."
+        },
+        "programId": {
+          "type": "string",
+          "description": "Parent ProgramEntry document ID."
+        },
+        "title": {
+          "type": "string",
+          "description": "Title of this documentation module (1-140 chars)."
+        },
+        "category": {
+          "type": "string",
+          "enum": ["MANUAL", "REGRAS", "FAQ", "CODIGO", "OUTRO"],
+          "description": "Classification of this documentation module."
+        },
+        "content": {
+          "type": "string",
+          "description": "Extensive documentation text taught to the AI (1-150000 chars)."
+        },
+        "charCount": {
+          "type": "integer",
+          "description": "Character length of content."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp set via FieldValue.serverTimestamp() on creation."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp set via FieldValue.serverTimestamp() on creation and update."
+        }
+      },
+      "required": [
+        "userId",
+        "programId",
+        "title",
+        "category",
+        "content",
+        "charCount",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ChatMessage": {
+      "title": "ChatMessage",
+      "description": "A user prompt or AI assistant reply persisted per user.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Owner Firebase Auth UID."
+        },
+        "programScopeId": {
+          "type": "string",
+          "description": "Active scope identifier (ALL_ACTIVE or a specific programId)."
+        },
+        "role": {
+          "type": "string",
+          "enum": ["user", "model"],
+          "description": "Message author role."
+        },
+        "text": {
+          "type": "string",
+          "description": "Message body (1-40000 chars)."
+        },
+        "modelUsed": {
+          "type": "string",
+          "description": "Gemini model identifier used for generation (0-80 chars)."
+        },
+        "contextMode": {
+          "type": "string",
+          "enum": ["SMART_RAG", "FULL_CONTEXT", "USER_INPUT"],
+          "description": "Context budgeting mode used for this message."
+        },
+        "estimatedInputTokens": {
+          "type": "integer",
+          "description": "Estimated input tokens sent for cost transparency."
+        },
+        "matchedSources": {
+          "type": "array",
+          "description": "Up to 10 module titles matched by local retrieval."
+        },
+        "outOfScope": {
+          "type": "boolean",
+          "description": "True when the assistant refused an out-of-scope question."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp set via FieldValue.serverTimestamp() on creation."
+        }
+      },
+      "required": [
+        "userId",
+        "programScopeId",
+        "role",
+        "text",
+        "modelUsed",
+        "contextMode",
+        "estimatedInputTokens",
+        "matchedSources",
+        "outOfScope",
+        "createdAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}/programs/{programId}": {
+      "schema": {
+        "$ref": "#/entities/ProgramEntry"
+      },
+      "description": "Programs taught by the authenticated user."
+    },
+    "/users/{userId}/modules/{moduleId}": {
+      "schema": {
+        "$ref": "#/entities/ProgramModule"
+      },
+      "description": "Extensive documentation modules belonging to the user's programs."
+    },
+    "/users/{userId}/messages/{messageId}": {
+      "schema": {
+        "$ref": "#/entities/ChatMessage"
+      },
+      "description": "Chat history messages scoped to the authenticated user."
+    }
+  }
+}
