@@ -32,14 +32,16 @@ jobs:
             exit 1
           fi
 
-      - name: Preparar keystore de debug
+      - name: Preparar keystore de assinatura (mantendo certificado do Firebase)
         run: |
           if [ -f debug.keystore.base64 ]; then
-            tr -d '\r\n' < debug.keystore.base64 | base64 -d > debug.keystore
+            tr -d '\r\n' < debug.keystore.base64 | base64 -d > my-upload-key.jks
+            keytool -changealias -keystore my-upload-key.jks -storepass android \
+              -alias androiddebugkey -destalias upload -keypass android
           else
-            keytool -genkeypair -v -keystore debug.keystore -storepass android \
-              -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 \
-              -validity 10000 -dname "CN=Android Debug,O=Android,C=BR"
+            keytool -genkeypair -v -keystore my-upload-key.jks -storepass android \
+              -alias upload -keypass android -keyalg RSA -keysize 2048 \
+              -validity 10000 -dname "CN=Android Release,O=Android,C=BR"
           fi
 
       - name: Aceitar licenças do Android SDK
@@ -49,11 +51,15 @@ jobs:
       - name: Configurar Gradle
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Compilar APK
+      - name: Compilar APK Release (com App Check reCAPTCHA ativo)
+        env:
+          KEYSTORE_PATH: ${{ github.workspace }}/my-upload-key.jks
+          STORE_PASSWORD: android
+          KEY_PASSWORD: android
         run: |
           chmod +x gradlew
-          ./gradlew :app:assembleDebug --no-daemon
-          cp app/build/outputs/apk/debug/app-debug.apk DocMind-TI-RedeEconomia.apk
+          ./gradlew :app:assembleRelease --no-daemon
+          cp app/build/outputs/apk/release/app-release.apk DocMind-TI-RedeEconomia.apk
 
       - name: Salvar APK como Artifact
         uses: actions/upload-artifact@v4
@@ -72,5 +78,5 @@ jobs:
           else
             gh release create latest-apk DocMind-TI-RedeEconomia.apk \
               --title "Último APK — I.A do T.I Rede Economia" \
-              --notes "APK gerado automaticamente pelo GitHub Actions."
+              --notes "APK Release gerado automaticamente pelo GitHub Actions (com Firebase App Check reCAPTCHA)."
           fi
