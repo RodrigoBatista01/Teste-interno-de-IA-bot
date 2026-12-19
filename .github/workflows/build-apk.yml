@@ -21,7 +21,7 @@ jobs:
           distribution: temurin
           java-version: "21"
 
-      - name: Restaurar google-services.json
+      - name: Restaurar e validar google-services.json
         env:
           GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
         run: |
@@ -31,6 +31,17 @@ jobs:
             echo "::error::Falta adicionar o segredo GOOGLE_SERVICES_JSON no GitHub (Settings > Secrets and variables > Actions)."
             exit 1
           fi
+          python3 -c '
+          import json, sys
+          try:
+              data = json.load(open("app/google-services.json", encoding="utf-8-sig"))
+              if "project_info" not in data or "client" not in data:
+                  raise ValueError("faltam campos project_info/client")
+          except Exception as e:
+              print("::error::O segredo GOOGLE_SERVICES_JSON no GitHub está inválido (precisa ser o JSON completo de app/google-services.json, começando com { e terminando com }). Detalhe:", e)
+              sys.exit(1)
+          print("google-services.json validado com sucesso.")
+          '
 
       - name: Verificar ou restaurar firebase_applet_config.xml (App Check reCAPTCHA)
         env:
@@ -45,7 +56,17 @@ jobs:
             echo "::error::recaptcha_site_key ausente! Adicione o segredo FIREBASE_APPLET_CONFIG_XML no GitHub com o conteúdo de app/src/main/res/values/firebase_applet_config.xml."
             exit 1
           fi
-          echo "recaptcha_site_key verificado com sucesso."
+          python3 -c '
+          import xml.etree.ElementTree as ET, sys, os
+          p = "app/src/main/res/values/firebase_applet_config.xml"
+          if os.path.exists(p):
+              try:
+                  ET.parse(p)
+              except Exception as e:
+                  print("::error::O segredo FIREBASE_APPLET_CONFIG_XML no GitHub não é um XML válido:", e)
+                  sys.exit(1)
+          print("firebase_applet_config.xml / recaptcha_site_key validado com sucesso.")
+          '
 
       - name: Preparar keystore de assinatura (mantendo certificado do Firebase)
         run: |
