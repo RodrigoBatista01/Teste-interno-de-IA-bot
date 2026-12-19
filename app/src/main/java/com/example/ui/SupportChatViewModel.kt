@@ -135,9 +135,14 @@ class SupportChatViewModel(
                 throw e
             } catch (e: Exception) {
                 Log.e(TAG, "Chat request failed", e)
-                _status.value = ChatStatus.Error(
-                    e.localizedMessage ?: "Não foi possível responder agora. Verifique sua conexão."
-                )
+                val baseError = e.localizedMessage ?: "Não foi possível responder agora. Verifique sua conexão."
+                val detailedError = if ("app check" in baseError.lowercase()) {
+                    val diag = com.example.firebase.diagnoseAppCheckFailure()
+                    "$baseError ($diag)"
+                } else {
+                    baseError
+                }
+                _status.value = ChatStatus.Error(detailedError)
             }
         }
     }

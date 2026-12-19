@@ -32,6 +32,21 @@ jobs:
             exit 1
           fi
 
+      - name: Verificar ou restaurar firebase_applet_config.xml (App Check reCAPTCHA)
+        env:
+          FIREBASE_APPLET_CONFIG_XML: ${{ secrets.FIREBASE_APPLET_CONFIG_XML }}
+        run: |
+          TARGET="app/src/main/res/values/firebase_applet_config.xml"
+          if [ -n "$FIREBASE_APPLET_CONFIG_XML" ]; then
+            mkdir -p app/src/main/res/values
+            printf '%s' "$FIREBASE_APPLET_CONFIG_XML" > "$TARGET"
+          fi
+          if ! grep -rq "recaptcha_site_key" app/src/main/res/values/; then
+            echo "::error::recaptcha_site_key ausente! Adicione o segredo FIREBASE_APPLET_CONFIG_XML no GitHub com o conteúdo de app/src/main/res/values/firebase_applet_config.xml."
+            exit 1
+          fi
+          echo "recaptcha_site_key verificado com sucesso."
+
       - name: Preparar keystore de assinatura (mantendo certificado do Firebase)
         run: |
           if [ -f debug.keystore.base64 ]; then
