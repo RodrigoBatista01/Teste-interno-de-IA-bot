@@ -69,15 +69,24 @@ jobs:
           '
 
       - name: Preparar keystore de assinatura (mantendo certificado do Firebase)
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
         run: |
-          if [ -f debug.keystore.base64 ]; then
-            tr -d '\r\n' < debug.keystore.base64 | base64 -d > my-upload-key.jks
-            keytool -changealias -keystore my-upload-key.jks -storepass android \
-              -alias androiddebugkey -destalias upload -keypass android
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d ' \t\r\n' | base64 -d > my-upload-key.jks
+          elif [ -f debug.keystore.base64 ]; then
+            tr -d ' \t\r\n' < debug.keystore.base64 | base64 -d > my-upload-key.jks
           else
-            keytool -genkeypair -v -keystore my-upload-key.jks -storepass android \
-              -alias upload -keypass android -keyalg RSA -keysize 2048 \
-              -validity 10000 -dname "CN=Android Release,O=Android,C=BR"
+            echo "::error::Falta adicionar o segredo ANDROID_KEYSTORE_BASE64 no GitHub (Settings > Secrets and variables > Actions) com o conteúdo do arquivo debug.keystore.base64 do AI Studio. Sem ele, o APK fica com assinatura diferente da registrada no Firebase e o App Check bloqueia com 403."
+            exit 1
+          fi
+          keytool -changealias -keystore my-upload-key.jks -storepass android \
+            -alias androiddebugkey -destalias upload -keypass android
+          SHA1=$(keytool -list -v -keystore my-upload-key.jks -alias upload -storepass android -keypass android | grep -m1 'SHA1:' | awk '{print $2}')
+          echo "Certificado do APK validado (SHA1: $SHA1)"
+          if [ "$SHA1" != "3A:66:A4:03:D1:8C:4D:EB:ED:F4:FF:5B:38:BD:13:7C:25:6C:11:9E" ]; then
+            echo "::error::O SHA1 da keystore ($SHA1) não bate com o certificado registrado no Firebase (3A:66:A4:03:D1:8C:4D:EB:ED:F4:FF:5B:38:BD:13:7C:25:6C:11:9E). Copie o conteúdo completo de debug.keystore.base64 para o segredo ANDROID_KEYSTORE_BASE64."
+            exit 1
           fi
 
       - name: Aceitar licenças do Android SDK
