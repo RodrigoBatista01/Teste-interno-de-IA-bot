@@ -10,6 +10,7 @@ import com.example.data.SupportMessage
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -17,11 +18,18 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
 private const val TAG = "SupportChatViewModel"
+private const val PROGRESS_DURATION_HYDROGEN_MS = 18_000
+private const val PROGRESS_DURATION_LITE_MS = 8_000
+private const val PROGRESS_FINISH_ANIM_MS = 350L
+private const val PROGRESS_COMPLETE_HOLD_MS = 80L
 
 sealed interface ChatStatus {
     data object Idle : ChatStatus
-    data class Thinking(val label: String = "Digitando…") : ChatStatus
-    data class Streaming(val partialText: String) : ChatStatus
+    data class Thinking(
+        val label: String = "Digitando…",
+        val isCompleting: Boolean = false,
+        val expectedDurationMs: Int = PROGRESS_DURATION_HYDROGEN_MS
+    ) : ChatStatus
     data class Error(val message: String) : ChatStatus
 }
 
@@ -34,8 +42,11 @@ class SupportChatViewModel(
     private val _selectedApp = MutableStateFlow<SolidconApp?>(null)
     val selectedApp: StateFlow<SolidconApp?> = _selectedApp.asStateFlow()
 
-    private val _selectedModel = MutableStateFlow(AiModelOption.FLASH_3_8)
+    private val _selectedModel = MutableStateFlow(chatService.getActiveModel())
     val selectedModel: StateFlow<AiModelOption> = _selectedModel.asStateFlow()
+
+    private val _autoSwitchNotice = MutableStateFlow<String?>(null)
+    val autoSwitchNotice: StateFlow<String?> = _autoSwitchNotice.asStateFlow()
 
     private val _messages = MutableStateFlow<List<SupportMessage>>(emptyList())
     val messages: StateFlow<List<SupportMessage>> = _messages.asStateFlow()
@@ -46,7 +57,7 @@ class SupportChatViewModel(
     private var activeJob: Job? = null
 
     init {
-        // Pre-build the local Solidcon RAG index quietly in background right after login
+        // Pre-build the local Solidcon RAG index quietly in background right after launch
         viewModelScope.launch {
             try {
                 chatService.warmupIndex()
@@ -60,6 +71,12 @@ class SupportChatViewModel(
 
     fun selectModel(option: AiModelOption) {
         _selectedModel.value = option
+        chatService.setActiveModel(option)
+        _autoSwitchNotice.value = null
+    }
+
+    fun dismissAutoSwitchNotice() {
+        _autoSwitchNotice.value = null
     }
 
     fun selectApp(app: SolidconApp) {
@@ -86,35 +103,60 @@ class SupportChatViewModel(
         val currentApp = _selectedApp.value ?: return
         val question = rawText.trim()
         if (question.isEmpty()) return
-        if (_status.value is ChatStatus.Thinking || _status.value is ChatStatus.Streaming) return
+        if (_status.value is ChatStatus.Thinking) return
 
         val historySnapshot = _messages.value.drop(1) // Exclude static greeting from API history
         val modelSnapshot = _selectedModel.value
+        val progressDurationMs = if (modelSnapshot == AiModelOption.FLASH_LITE) {
+            PROGRESS_DURATION_LITE_MS
+        } else {
+            PROGRESS_DURATION_HYDROGEN_MS
+        }
+
         val userMsg = SupportMessage(id = nextId++, fromUser = true, text = question)
         _messages.update { it + userMsg }
 
         activeJob = viewModelScope.launch {
-            _status.value = ChatStatus.Thinking("Digitando…")
+            _status.value = ChatStatus.Thinking(
+                label = "Digitando…",
+                isCompleting = false,
+                expectedDurationMs = progressDurationMs
+            )
             try {
-                val parsed = chatService.streamReply(
+                val parsed = chatService.generateReply(
                     selectedApp = currentApp,
                     modelOption = modelSnapshot,
                     question = question,
                     recentHistory = historySnapshot,
                     onFailover = { from, to ->
-                        _selectedModel.value = to
+                        // Sticky failover: mantém o Flash Lite selecionado para as próximas perguntas
+                        if (from == AiModelOption.HYDROGEN && to == AiModelOption.FLASH_LITE) {
+                            _selectedModel.value = to
+                            _autoSwitchNotice.value =
+                                "Modo rápido (${to.fullLabel}) ativado automaticamente"
+                        }
+                        val currentDuration = (_status.value as? ChatStatus.Thinking)?.expectedDurationMs
+                            ?: progressDurationMs
                         _status.value = ChatStatus.Thinking(
-                            "Trocando de ${from.shortLabel} para ${to.fullLabel}… digitando…"
+                            label = "Alternando para ${to.fullLabel}…",
+                            isCompleting = false,
+                            expectedDurationMs = currentDuration
                         )
-                    },
-                    onVisibleChunk = { partial ->
-                        _status.value = ChatStatus.Streaming(partial)
                     }
                 )
                 if (parsed.text.isNotBlank() || parsed.quickOptions.isNotEmpty()) {
                     val replyText = parsed.text.ifBlank {
                         "Escolha uma das opções abaixo para eu te ajudar:"
                     }
+                    // Acelera a barra até 100% (~350ms) e aguarda ~80ms antes de revelar a resposta
+                    val thinking = _status.value as? ChatStatus.Thinking
+                    _status.value = ChatStatus.Thinking(
+                        label = thinking?.label ?: "Digitando…",
+                        isCompleting = true,
+                        expectedDurationMs = thinking?.expectedDurationMs ?: progressDurationMs
+                    )
+                    delay(PROGRESS_FINISH_ANIM_MS + PROGRESS_COMPLETE_HOLD_MS)
+
                     _messages.update {
                         it + SupportMessage(
                             id = nextId++,

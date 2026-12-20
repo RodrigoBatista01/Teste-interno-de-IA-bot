@@ -15,4 +15,5 @@
     <string name="selector_title">Sobre qual sistema você quer saber?</string>
     <string name="selector_subtitle">Tire suas dúvidas sobre os aplicativos Solidcon. Escolha um módulo para começar.</string>
     <string name="badge_reinforced_kb">Base de conhecimento reforçado.</string>
+    <string name="app_version_format">v%1$s</string>
 </resources>

@@ -2,6 +2,10 @@ package com.example.ui.screens
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.CubicBezierEasing
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.slideInVertically
 import androidx.compose.foundation.Image
@@ -14,10 +18,12 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.consumeWindowInsets
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
@@ -88,9 +94,11 @@ import com.example.ui.theme.OnlineGreen
 fun SupportChatScreen(
     selectedApp: SolidconApp,
     selectedModel: AiModelOption,
+    autoSwitchNotice: String? = null,
     messages: List<SupportMessage>,
     status: ChatStatus,
     onSelectModel: (AiModelOption) -> Unit,
+    onDismissAutoSwitchNotice: () -> Unit = {},
     onSendMessage: (String) -> Unit,
     onStopGeneration: () -> Unit,
     onDismissError: () -> Unit,
@@ -104,7 +112,7 @@ fun SupportChatScreen(
     var inputText by rememberSaveable { mutableStateOf("") }
     val listState = rememberLazyListState()
 
-    val isBusy = status is ChatStatus.Thinking || status is ChatStatus.Streaming
+    val isBusy = status is ChatStatus.Thinking
     val hasConversation = messages.size > 1
     val activeQuickOptions = if (!isBusy) {
         messages.lastOrNull()?.takeIf { !it.fromUser }?.quickOptions.orEmpty()
@@ -129,7 +137,7 @@ fun SupportChatScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
-                .imePadding(),
+                .consumeWindowInsets(innerPadding),
             contentAlignment = Alignment.TopCenter
         ) {
             Column(
@@ -320,6 +328,38 @@ fun SupportChatScreen(
                             }
                         }
                         HorizontalDivider(color = colorScheme.outlineVariant, thickness = 1.dp)
+                        AnimatedVisibility(visible = !autoSwitchNotice.isNullOrBlank()) {
+                            Surface(
+                                color = colorScheme.surfaceContainerHigh,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable { onDismissAutoSwitchNotice() }
+                                    .testTag("auto_switch_notice")
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 16.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Filled.AutoAwesome,
+                                        contentDescription = null,
+                                        tint = colorScheme.primary,
+                                        modifier = Modifier.size(13.dp)
+                                    )
+                                    Text(
+                                        text = autoSwitchNotice.orEmpty(),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                }
+                            }
+                        }
                     }
                 }
 
@@ -362,36 +402,14 @@ fun SupportChatScreen(
                         }
                     }
 
-                    // Minimal Typing / Streaming Indicator
+                    // Minimal Typing Indicator + High-Contrast Fluid Progress Bar
                     if (status is ChatStatus.Thinking) {
                         item(key = "thinking_bubble") {
-                            RobotBubbleContainer {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                ) {
-                                    CircularProgressIndicator(
-                                        modifier = Modifier.size(14.dp),
-                                        strokeWidth = 2.dp,
-                                        color = colorScheme.primary
-                                    )
-                                    Text(
-                                        text = status.label,
-                                        style = MaterialTheme.typography.bodyMedium,
-                                        color = colorScheme.onSurfaceVariant
-                                    )
-                                }
-                            }
-                        }
-                    } else if (status is ChatStatus.Streaming) {
-                        item(key = "streaming_bubble") {
-                            RobotBubbleContainer {
-                                Text(
-                                    text = formatFriendlyMarkdown(status.partialText, colorScheme.primary),
-                                    style = MaterialTheme.typography.bodyLarge,
-                                    color = colorScheme.onSurface
-                                )
-                            }
+                            TypingProgressBubble(
+                                label = status.label,
+                                isCompleting = status.isCompleting,
+                                expectedDurationMs = status.expectedDurationMs
+                            )
                         }
                     }
                 }
@@ -645,6 +663,83 @@ private fun RobotBubbleContainer(content: @Composable () -> Unit) {
         ) {
             Box(modifier = Modifier.padding(horizontal = 14.dp, vertical = 11.dp)) {
                 content()
+            }
+        }
+    }
+}
+
+private val PROGRESS_DECEL_EASING = CubicBezierEasing(0.18f, 0.72f, 0.32f, 1.0f)
+
+@Composable
+private fun TypingProgressBubble(
+    label: String,
+    isCompleting: Boolean,
+    expectedDurationMs: Int
+) {
+    val colorScheme = MaterialTheme.colorScheme
+    val progress = remember { Animatable(0f) }
+
+    LaunchedEffect(isCompleting) {
+        if (isCompleting) {
+            progress.animateTo(
+                targetValue = 1f,
+                animationSpec = tween(
+                    durationMillis = 350,
+                    easing = FastOutSlowInEasing
+                )
+            )
+        } else {
+            progress.animateTo(
+                targetValue = 0.92f,
+                animationSpec = tween(
+                    durationMillis = expectedDurationMs,
+                    easing = PROGRESS_DECEL_EASING
+                )
+            )
+        }
+    }
+
+    RobotBubbleContainer {
+        Column(
+            modifier = Modifier.widthIn(min = 196.dp, max = 260.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(14.dp),
+                    strokeWidth = 2.dp,
+                    color = colorScheme.primary
+                )
+                Text(
+                    text = label,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = colorScheme.onSurfaceVariant
+                )
+            }
+
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(7.dp)
+                    .clip(RoundedCornerShape(50))
+                    .background(colorScheme.onSurface.copy(alpha = 0.16f))
+                    .border(
+                        width = 0.5.dp,
+                        color = colorScheme.outline.copy(alpha = 0.35f),
+                        shape = RoundedCornerShape(50)
+                    )
+                    .testTag("typing_progress_bar")
+            ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxHeight()
+                        .fillMaxWidth(fraction = progress.value.coerceIn(0f, 1f))
+                        .clip(RoundedCornerShape(50))
+                        .background(colorScheme.primary)
+                )
             }
         }
     }

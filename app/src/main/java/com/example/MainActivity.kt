@@ -102,6 +102,7 @@ class MainActivity : ComponentActivity() {
                             )
                             val selectedApp by viewModel.selectedApp.collectAsStateWithLifecycle()
                             val selectedModel by viewModel.selectedModel.collectAsStateWithLifecycle()
+                            val autoSwitchNotice by viewModel.autoSwitchNotice.collectAsStateWithLifecycle()
                             val messages by viewModel.messages.collectAsStateWithLifecycle()
                             val status by viewModel.status.collectAsStateWithLifecycle()
 
@@ -128,9 +129,11 @@ class MainActivity : ComponentActivity() {
                                     SupportChatScreen(
                                         selectedApp = app,
                                         selectedModel = selectedModel,
+                                        autoSwitchNotice = autoSwitchNotice,
                                         messages = messages,
                                         status = status,
                                         onSelectModel = viewModel::selectModel,
+                                        onDismissAutoSwitchNotice = viewModel::dismissAutoSwitchNotice,
                                         onSendMessage = viewModel::sendMessage,
                                         onStopGeneration = viewModel::stopGeneration,
                                         onDismissError = viewModel::dismissError,

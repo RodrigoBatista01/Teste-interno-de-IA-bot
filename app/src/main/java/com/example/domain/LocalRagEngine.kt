@@ -2,6 +2,7 @@ package com.example.domain
 
 import com.example.data.SecaoConhecimento
 import java.text.Normalizer
+import kotlin.math.abs
 import kotlin.math.ln
 import kotlin.math.max
 import kotlin.math.min
@@ -13,14 +14,22 @@ data class KnowledgeChunk(
     val appTag: String,
     val isTutorial: Boolean,
     val isTroubleshooting: Boolean,
+    val isChain: Boolean,
     val isReinforced: Boolean,
-    val priorityBoost: Double
+    val priorityBoost: Double,
+    val sourceBase: String = "",
+    val tutorialCode: String? = null
 )
 
 private data class Posting(
     val docIndex: Int,
     val bodyFreq: Int,
     val titleFreq: Int
+)
+
+private data class ExpandedQuery(
+    val originalTokens: Set<String>,
+    val synonymTokens: Set<String>
 )
 
 data class RagSearchResult(
@@ -30,28 +39,53 @@ data class RagSearchResult(
 
 /**
  * Índice invertido local (BM25 em memória) compilado uma única vez.
- * Prioriza os roteiros reforçados, sinônimos do dia a dia, tutoriais passo a passo
- * e casos de diagnóstico, removendo linhas técnicas cruas apenas da base legada.
+ * Prioriza roteiros reforçados, sinônimos do dia a dia, tutoriais passo a passo,
+ * casos de diagnóstico e cadeias de interligação entre módulos.
  */
 class SolidconRagIndex private constructor(
     private val chunks: List<KnowledgeChunk>,
     private val invertedIndex: Map<String, List<Posting>>,
+    private val sortedVocab: List<String>,
+    private val tutorialChunksByKey: Map<Pair<String, String>, List<Int>>,
     private val docLengths: IntArray,
     private val avgDocLength: Double
 ) {
+    val totalChunks: Int
+        get() = chunks.size
+
+    fun chunkCountByAppTag(): Map<String, Int> {
+        val counts = LinkedHashMap<String, Int>()
+        for (chunk in chunks) {
+            counts[chunk.appTag] = (counts[chunk.appTag] ?: 0) + 1
+        }
+        return counts
+    }
+
     fun searchWithCrossModule(
         query: String,
         primaryAppTag: String,
-        maxPrimaryChunks: Int = 7,
-        maxPrimaryChars: Int = 8400,
+        secondaryQuery: String? = null,
+        secondaryQueryWeight: Double = 0.55,
+        maxPrimaryChunks: Int = 9,
+        maxPrimaryChars: Int = 10500,
         maxCrossChunks: Int = 2,
-        maxCrossChars: Int = 2000
+        maxCrossChars: Int = 1600
     ): RagSearchResult {
         if (chunks.isEmpty()) return RagSearchResult("", "")
 
-        val baseTokens = tokenize(query)
-        val expandedTokens = expandQuerySynonyms(baseTokens)
-        if (expandedTokens.isEmpty()) {
+        val primaryExpanded = expandQuery(query)
+        val secondaryExpanded = if (!secondaryQuery.isNullOrBlank()) {
+            expandQuery(secondaryQuery)
+        } else {
+            ExpandedQuery(emptySet(), emptySet())
+        }
+
+        val hasAnyTokens = primaryExpanded.originalTokens.isNotEmpty() ||
+            primaryExpanded.synonymTokens.isNotEmpty() ||
+            secondaryExpanded.originalTokens.isNotEmpty() ||
+            secondaryExpanded.synonymTokens.isNotEmpty()
+
+        if (!hasAnyTokens) {
             val fallback = chunks
                 .filter { it.appTag == primaryAppTag || it.appTag == "GERAL" }
                 .sortedWith(
@@ -65,32 +99,81 @@ class SolidconRagIndex private constructor(
             )
         }
 
-        val prefersTroubleshooting = isTroubleshootingQuery(query)
-        val originalTokenSet = baseTokens.toSet()
-        val uniqueQuery = expandedTokens.distinct()
+        val combinedTextForIntent = if (secondaryQuery.isNullOrBlank()) query else "$query $secondaryQuery"
+        val prefersTroubleshooting = isTroubleshootingQuery(combinedTextForIntent)
+        val prefersIntegration = isIntegrationQuery(combinedTextForIntent)
 
         val rawScores = DoubleArray(chunks.size)
         val docCount = chunks.size.toDouble()
         val k1 = 1.5
         val b = 0.75
 
-        for (qTerm in uniqueQuery) {
-            val termWeight = if (qTerm in originalTokenSet) 1.0 else 0.72
-            val exactPostings = invertedIndex[qTerm]
-            if (exactPostings != null) {
-                accumulateScore(exactPostings, docCount, k1, b, weightMultiplier = termWeight, scores = rawScores)
-            }
+        val scoredExactTerms = HashSet<String>()
 
-            // Light prefix matching for Portuguese inflections on original user words
-            if (qTerm in originalTokenSet && qTerm.length >= 4) {
-                var prefixHits = 0
-                for ((vocabTerm, postings) in invertedIndex) {
-                    if (vocabTerm == qTerm) continue
-                    if (vocabTerm.startsWith(qTerm) || (vocabTerm.length >= 5 && qTerm.startsWith(vocabTerm))) {
-                        accumulateScore(postings, docCount, k1, b, weightMultiplier = 0.60, scores = rawScores)
-                        prefixHits++
-                        if (prefixHits >= 8) break
-                    }
+        // 1. Termos originais da pergunta atual (peso 1.0) + prefixo determinístico (0.60)
+        for (qTerm in primaryExpanded.originalTokens) {
+            scoredExactTerms.add(qTerm)
+            invertedIndex[qTerm]?.let { postings ->
+                accumulateScore(postings, docCount, k1, b, weightMultiplier = 1.0, scores = rawScores)
+            }
+            if (qTerm.length >= 4) {
+                scoreDeterministicPrefixes(
+                    qTerm = qTerm,
+                    docCount = docCount,
+                    k1 = k1,
+                    b = b,
+                    weightMultiplier = 0.60,
+                    maxHits = 8,
+                    scores = rawScores
+                )
+            }
+        }
+
+        // 2. Sinônimos expandidos da pergunta atual (peso 0.72)
+        for (synTerm in primaryExpanded.synonymTokens) {
+            if (!scoredExactTerms.add(synTerm)) continue
+            invertedIndex[synTerm]?.let { postings ->
+                accumulateScore(postings, docCount, k1, b, weightMultiplier = 0.72, scores = rawScores)
+            }
+        }
+
+        // 3. Contexto da pergunta anterior (follow-up curto) com peso reduzido (0.55)
+        if (secondaryExpanded.originalTokens.isNotEmpty() || secondaryExpanded.synonymTokens.isNotEmpty()) {
+            for (qTerm in secondaryExpanded.originalTokens) {
+                if (!scoredExactTerms.add(qTerm)) continue
+                invertedIndex[qTerm]?.let { postings ->
+                    accumulateScore(
+                        postings,
+                        docCount,
+                        k1,
+                        b,
+                        weightMultiplier = secondaryQueryWeight,
+                        scores = rawScores
+                    )
+                }
+                if (qTerm.length >= 4) {
+                    scoreDeterministicPrefixes(
+                        qTerm = qTerm,
+                        docCount = docCount,
+                        k1 = k1,
+                        b = b,
+                        weightMultiplier = 0.60 * secondaryQueryWeight,
+                        maxHits = 5,
+                        scores = rawScores
+                    )
+                }
+            }
+            for (synTerm in secondaryExpanded.synonymTokens) {
+                if (!scoredExactTerms.add(synTerm)) continue
+                invertedIndex[synTerm]?.let { postings ->
+                    accumulateScore(
+                        postings,
+                        docCount,
+                        k1,
+                        b,
+                        weightMultiplier = 0.72 * secondaryQueryWeight,
+                        scores = rawScores
+                    )
                 }
             }
         }
@@ -105,9 +188,10 @@ class SolidconRagIndex private constructor(
             val chunk = chunks[i]
             var adjusted = baseScore * chunk.priorityBoost
             if (prefersTroubleshooting && chunk.isTroubleshooting) adjusted *= 1.40
+            if (prefersIntegration && chunk.isChain) adjusted *= 1.25
 
             if (chunk.appTag == primaryAppTag || chunk.appTag == "GERAL") {
-                val primaryWeight = if (chunk.appTag == primaryAppTag) 1.65 else 0.90
+                val primaryWeight = if (chunk.appTag == primaryAppTag) 2.15 else 0.95
                 primaryScored.add(i to (adjusted * primaryWeight))
             } else {
                 crossScored.add(i to adjusted)
@@ -119,7 +203,9 @@ class SolidconRagIndex private constructor(
 
         val topPrimaryRaw = primaryScored.firstOrNull()?.let { rawScores[it.first] } ?: 0.0
         val primaryChunks = if (primaryScored.isNotEmpty()) {
-            primaryScored.take(maxPrimaryChunks).map { chunks[it.first] }
+            val initialIndices = primaryScored.take(maxPrimaryChunks).map { it.first }
+            val resolvedIndices = resolveRotaTutorials(initialIndices, maxPrimaryChunks)
+            resolvedIndices.map { chunks[it] }
         } else {
             chunks
                 .filter { it.appTag == primaryAppTag }
@@ -128,7 +214,7 @@ class SolidconRagIndex private constructor(
         }
 
         // Only surface cross-module chunks when they genuinely match the user's topic strongly
-        val crossThreshold = (topPrimaryRaw * 0.50).coerceAtLeast(2.2)
+        val crossThreshold = (topPrimaryRaw * 0.65).coerceAtLeast(3.0)
         val crossChunks = crossScored
             .filter { rawScores[it.first] >= crossThreshold }
             .distinctBy { chunks[it.first].appTag }
@@ -139,6 +225,76 @@ class SolidconRagIndex private constructor(
             primaryContext = formatChunks(primaryChunks, maxPrimaryChars, includeAppLabel = false),
             relatedOtherModulesContext = formatChunks(crossChunks, maxCrossChars, includeAppLabel = true)
         )
+    }
+
+    /**
+     * Busca prefixada determinística: ordena candidatos por menor diferença de tamanho
+     * e ordem alfabética antes de aplicar o limite de acertos.
+     */
+    private fun scoreDeterministicPrefixes(
+        qTerm: String,
+        docCount: Double,
+        k1: Double,
+        b: Double,
+        weightMultiplier: Double,
+        maxHits: Int,
+        scores: DoubleArray
+    ) {
+        val candidates = ArrayList<String>(16)
+        for (vocabTerm in sortedVocab) {
+            if (vocabTerm == qTerm) continue
+            if (vocabTerm.startsWith(qTerm) || (vocabTerm.length >= 5 && qTerm.startsWith(vocabTerm))) {
+                candidates.add(vocabTerm)
+            }
+        }
+        if (candidates.isEmpty()) return
+
+        candidates.sortWith(
+            compareBy<String>({ abs(it.length - qTerm.length) }, { it })
+        )
+
+        val limit = min(maxHits, candidates.size)
+        for (idx in 0 until limit) {
+            val postings = invertedIndex[candidates[idx]] ?: continue
+            accumulateScore(postings, docCount, k1, b, weightMultiplier = weightMultiplier, scores = scores)
+        }
+    }
+
+    /**
+     * Se algum bloco [ROTA] entrar nos principais resultados e citar "Veja Tutorial XX.YY",
+     * inclui automaticamente o(s) bloco(s) [TUTORIAL] XX.YY correspondente(s) da mesma base
+     * nos resultados principais (sem duplicar e respeitando o limite maxPrimaryChunks).
+     */
+    private fun resolveRotaTutorials(
+        initialIndices: List<Int>,
+        maxPrimaryChunks: Int
+    ): List<Int> {
+        val resolved = ArrayList<Int>(maxPrimaryChunks + 4)
+        val seen = HashSet<Int>(maxPrimaryChunks * 2)
+
+        for (docIdx in initialIndices) {
+            if (seen.add(docIdx)) {
+                resolved.add(docIdx)
+            }
+            val chunk = chunks[docIdx]
+            if (chunk.sectionTitle.startsWith("[ROTA]")) {
+                val codes = extractReferencedTutorialCodes(chunk.text)
+                for (code in codes) {
+                    val tutIndices = tutorialChunksByKey[chunk.sourceBase to code] ?: continue
+                    for (tutIdx in tutIndices) {
+                        if (seen.add(tutIdx)) {
+                            resolved.add(tutIdx)
+                        }
+                    }
+                }
+            }
+        }
+
+        return if (resolved.size <= maxPrimaryChunks) {
+            resolved
+        } else {
+            resolved.take(maxPrimaryChunks)
+        }
     }
 
     private fun accumulateScore(
@@ -193,6 +349,10 @@ class SolidconRagIndex private constructor(
         private const val CHUNK_SIZE_CHARS = 1450
         private const val CHUNK_OVERLAP_CHARS = 160
 
+        private val TUTORIAL_HEADER_CODE_REGEX = Regex("^\\[TUTORIAL]\\s+(\\d{2}\\.\\d{2})\\b")
+        private val VEJA_TUTORIAL_REGEX = Regex("(?i)Veja\\s+Tutorial\\s+([0-9.,\\se]+)")
+        private val CODE_REGEX = Regex("\\d{2}\\.\\d{2}")
+
         private val PORTUGUESE_STOPWORDS = setOf(
             "a", "o", "as", "os", "de", "da", "do", "das", "dos", "e", "em", "no", "na",
             "nos", "nas", "para", "por", "com", "sem", "um", "uma", "uns", "umas", "que",
@@ -203,14 +363,54 @@ class SolidconRagIndex private constructor(
             "preciso", "ajuda", "sistema", "solidcon", "programa", "tela"
         )
 
-        // Everyday store slang -> exact Solidcon terms so searches hit tutorials/params reliably
+        // Expressões compostas do dia a dia da operação -> termos exatos da base Solidcon
+        private val PHRASE_SYNONYMS: Map<String, List<String>> = mapOf(
+            "bater caixa" to listOf("boletim", "turno", "sangria", "fechamento", "conferencia"),
+            "bater o caixa" to listOf("boletim", "turno", "sangria", "fechamento", "conferencia"),
+            "dar baixa" to listOf("baixa", "pagar", "receber", "boleto", "titulo"),
+            "subir xml" to listOf("baixar", "xml", "manifestacao", "ciencia", "entrada", "nota", "fiscal"),
+            "entrar nota" to listOf("baixar", "xml", "manifestacao", "ciencia", "entrada", "nota", "fiscal"),
+            "entrar com nota" to listOf("baixar", "xml", "manifestacao", "ciencia", "entrada", "nota", "fiscal"),
+            "dar entrada" to listOf("baixar", "xml", "manifestacao", "ciencia", "entrada", "nota", "fiscal"),
+            "virar preco" to listOf("preco", "alteracao", "pendentes", "carga", "loja"),
+            "virar o preco" to listOf("preco", "alteracao", "pendentes", "carga", "loja"),
+            "mudar preco" to listOf("preco", "alteracao", "pendentes", "carga", "loja"),
+            "mudar o preco" to listOf("preco", "alteracao", "pendentes", "carga", "loja"),
+            "cupom preso" to listOf("nfce", "rejeitada", "contingencia", "inutilizacao"),
+            "guardar palete" to listOf("enderecamento", "entradas", "uma", "armazenar", "baixa"),
+            "guardar o palete" to listOf("enderecamento", "entradas", "uma", "armazenar", "baixa"),
+            "passar no cartao" to listOf("tef", "pos", "modalidade", "sitef", "conciliacao"),
+            "passar cartao" to listOf("tef", "pos", "modalidade", "sitef", "conciliacao"),
+            "vale troca" to listOf("vale", "compra", "presente", "devolucao", "cupom"),
+            "trocar produto" to listOf("devolucao", "cupom", "vale", "compra", "nota")
+        )
+
+        // Sinônimos de palavra única do dia a dia -> termos exatos da base Solidcon
         private val STORE_SYNONYMS: Map<String, List<String>> = mapOf(
-            "maquininha" to listOf("pos", "nsu", "econf", "cartao"),
-            "maquininhas" to listOf("pos", "nsu", "econf", "cartao"),
-            "maquina" to listOf("pos", "tef"),
+            "vale" to listOf("compra", "presente", "devolucao", "cupom"),
+            "devolver" to listOf("devolucao", "cupom", "vale", "compra", "nota"),
+            "maquininha" to listOf("pos", "nsu", "econf", "cartao", "comprovante"),
+            "maquininhas" to listOf("pos", "nsu", "econf", "cartao", "comprovante"),
+            "maquina" to listOf("pos", "tef", "comprovante"),
+            "boleto" to listOf("cnab", "cobranca", "remessa", "retorno", "baixa"),
+            "boletos" to listOf("cnab", "cobranca", "remessa", "retorno", "baixa"),
+            "etiqueta" to listOf("cartaz", "gondola", "codigo", "barras", "uma", "balanca"),
+            "etiquetas" to listOf("cartaz", "gondola", "codigo", "barras", "uma", "balanca"),
+            "rejeitado" to listOf("nfce", "rejeitada", "contingencia", "inutilizacao"),
+            "rejeitada" to listOf("nfce", "rejeitada", "contingencia", "inutilizacao"),
+            "rejeitados" to listOf("nfce", "rejeitada", "contingencia", "inutilizacao"),
+            "rejeitadas" to listOf("nfce", "rejeitada", "contingencia", "inutilizacao"),
+            "separar" to listOf("separacao", "expedicao", "ume", "carga", "corte"),
+            "separacao" to listOf("expedicao", "ume", "carga", "corte"),
+            "travado" to listOf("unlock", "destravar", "bloqueados", "bloqueado"),
+            "travada" to listOf("unlock", "destravar", "bloqueados", "bloqueado"),
+            "preso" to listOf("unlock", "destravar", "bloqueados", "bloqueado", "contingencia"),
+            "presa" to listOf("unlock", "destravar", "bloqueados", "bloqueado", "contingencia"),
+            "palete" to listOf("enderecamento", "entradas", "uma", "armazenar", "baixa"),
+            "paletes" to listOf("enderecamento", "entradas", "uma", "armazenar", "baixa"),
             "tolerancia" to listOf("margem", "limite", "gramas", "peso", "verificacao"),
             "diferenca" to listOf("margem", "limite", "gramas", "divergencia"),
-            "caixa" to listOf("pdv", "checkout"),
+            "caixa" to listOf("pdv", "checkout", "boletim"),
             "caixas" to listOf("pdv", "checkout"),
             "atalho" to listOf("teclado", "direto", "funcao", "scan"),
             "atalhos" to listOf("teclado", "direto", "funcao", "scan"),
@@ -222,48 +422,39 @@ class SolidconRagIndex private constructor(
             "delivery" to listOf("ifood", "99food", "entrega", "carga"),
             "entregas" to listOf("dav", "carga", "zoneamento", "entregadores"),
             "cancelar" to listOf("cancelamento", "estorno", "inutilizacao"),
-            "fechamento" to listOf("sangria", "boletim", "reducao", "cupom"),
+            "fechamento" to listOf("sangria", "boletim", "turno", "conferencia", "reducao"),
             "contagem" to listOf("inventario", "coletor", "coletagem"),
             "balanca" to listOf("peso", "tara", "fracionado", "gramas"),
             "clube" to listOf("fidelidade", "mercafacil", "desconto", "cpf"),
             "fidelidade" to listOf("clube", "bins", "cpf", "desconto"),
-            "nota" to listOf("nfce", "nfe", "cupom", "contingencia", "rejeitada"),
-            "notas" to listOf("nfce", "nfe", "cupom", "contingencia", "rejeitada"),
-            "pagamento" to listOf("modalidade", "tef", "pos", "pix"),
-            "pagamentos" to listOf("modalidade", "tef", "pos", "pix"),
+            "nota" to listOf("nfce", "nfe", "cupom", "contingencia", "rejeitada", "entrada"),
+            "notas" to listOf("nfce", "nfe", "cupom", "contingencia", "rejeitada", "entrada"),
+            "pagamento" to listOf("modalidade", "tef", "pos", "pix", "baixa"),
+            "pagamentos" to listOf("modalidade", "tef", "pos", "pix", "baixa"),
             "convenio" to listOf("crediario", "baixa", "cliente"),
             "cracha" to listOf("operador", "biometria", "digital"),
-            "biometria" to listOf("operador", "digital", "cracha"),
-            "travado" to listOf("unlock", "destravar", "contingencia"),
-            "travada" to listOf("unlock", "destravar", "contingencia")
+            "biometria" to listOf("operador", "digital", "cracha")
         )
 
         private val NON_ALNUM_REGEX = Regex("[^a-z0-9_]+")
         private val DIACRITICS_REGEX = Regex("\\p{InCombiningDiacriticalMarks}+")
 
-        // Programmer-only lines stripped ONLY from legacy [TELA] entries
-        private val TECHNICAL_LINE_PREFIXES = listOf(
-            "- Metodos",
-            "- Ligacoes Logicas:",
-            "- Tabelas SQL:",
-            "- Grupos:",
-            "- Combos",
-            "- Campos",
-            "- Flags/Checks",
-            "- Botoes:",
-            "- Grids:",
-            "- Abas:",
-            "- Opcoes Radio:"
-        )
-
         fun build(sections: List<SecaoConhecimento>): SolidconRagIndex {
             val chunks = chunkSections(sections)
             val docLengths = IntArray(chunks.size)
             val postingLists = HashMap<String, MutableList<Posting>>(8192)
+            val tutorialChunksByKey = HashMap<Pair<String, String>, MutableList<Int>>()
             var totalLen = 0L
 
             for (docIdx in chunks.indices) {
                 val chunk = chunks[docIdx]
+
+                val tutCode = chunk.tutorialCode
+                if (tutCode != null) {
+                    val key = chunk.sourceBase to tutCode
+                    tutorialChunksByKey.getOrPut(key) { ArrayList(2) }.add(docIdx)
+                }
+
                 val titleTokens = tokenize("${chunk.sectionParent} ${chunk.sectionTitle}")
                 val bodyTokens = tokenize(chunk.text)
                 docLengths[docIdx] = bodyTokens.size.coerceAtLeast(1)
@@ -296,65 +487,70 @@ class SolidconRagIndex private constructor(
             }
 
             val avgLen = if (chunks.isEmpty()) 1.0 else (totalLen.toDouble() / chunks.size).coerceAtLeast(1.0)
+            val sortedVocab = postingLists.keys.sorted()
+
             return SolidconRagIndex(
                 chunks = chunks,
                 invertedIndex = postingLists,
+                sortedVocab = sortedVocab,
+                tutorialChunksByKey = tutorialChunksByKey,
                 docLengths = docLengths,
                 avgDocLength = avgLen
             )
         }
 
+        /**
+         * Extrai tokens relevantes (sem stopwords) para avaliar se uma pergunta
+         * é curta/follow-up e precisa combinar contexto da mensagem anterior.
+         */
+        fun extractContentTokens(text: String): List<String> = tokenize(text)
+
         private fun sanitizeBlockForAi(section: SecaoConhecimento): String {
             val raw = section.conteudo.trim()
-            if (section.isReinforced) {
-                // Reinforced entries are already 100% friendly Portuguese
-                return if (raw.startsWith(section.titulo)) raw else "${section.titulo}\n$raw"
-            }
-
-            if (!section.titulo.startsWith("[TELA]")) {
-                return "${section.titulo}\n$raw"
-            }
-
-            // Legacy base: strip programmer-only dump lines from [TELA]
-            val keptLines = raw.lines().filter { line ->
-                val trimmed = line.trim()
-                trimmed.isNotEmpty() && TECHNICAL_LINE_PREFIXES.none { trimmed.startsWith(it) }
-            }
-            return keptLines.joinToString("\n").trim()
+            // Ambas as bases reforçadas já são 100% amigáveis — preserva texto integral
+            // sem remover botões, campos, abas ou quadros.
+            return if (raw.startsWith(section.titulo)) raw else "${section.titulo}\n$raw"
         }
 
         private fun computePriorityBoost(section: SecaoConhecimento): Double {
             val t = section.titulo
-            if (section.isReinforced) {
-                return when {
-                    t.startsWith("[TUTORIAL]") -> 1.85
-                    t.startsWith("[ROTA]") -> 1.70
-                    t.startsWith("[CASO]") -> 1.65
-                    t.startsWith("[SUBTELA]") -> 1.50
-                    t.startsWith("[GRUPO]") || t.startsWith("[ABA CLASSICA]") -> 1.40
-                    t.startsWith("[TELA]") -> 1.05
-                    else -> 1.35
+            return when {
+                t.startsWith("[TUTORIAL]") -> 1.85
+                t.startsWith("[ROTA]") -> 1.70
+                t.startsWith("[CASO]") -> 1.65
+                t.startsWith("[CADEIA]") -> 1.55
+                t.startsWith("[SUBTELA]") -> 1.50
+                t.startsWith("[GRUPO]") || t.startsWith("[ABA CLASSICA]") -> 1.40
+                t.startsWith("[TELA]") -> 1.05
+                else -> 1.35
+            }
+        }
+
+        private fun extractTutorialCode(title: String): String? {
+            return TUTORIAL_HEADER_CODE_REGEX.find(title)?.groupValues?.getOrNull(1)
+        }
+
+        private fun extractReferencedTutorialCodes(rotaText: String): List<String> {
+            val codes = ArrayList<String>(2)
+            for (match in VEJA_TUTORIAL_REGEX.findAll(rotaText)) {
+                val tail = match.groupValues[1]
+                for (codeMatch in CODE_REGEX.findAll(tail)) {
+                    codes.add(codeMatch.value)
                 }
             }
-            val isRawScreenDump = t.startsWith("[TELA]")
-            val isRawModuleDump = t.startsWith("[MODULO]")
-            return when {
-                t.startsWith("[CASO]") -> 1.50
-                !isRawScreenDump && !isRawModuleDump -> 1.55
-                else -> 1.0
-            }
+            return codes
         }
 
         private fun chunkSections(sections: List<SecaoConhecimento>): List<KnowledgeChunk> {
             val result = ArrayList<KnowledgeChunk>(sections.size + 128)
             for (section in sections) {
                 val isRawScreenDump = section.titulo.startsWith("[TELA]")
-                val isRawModuleDump = section.titulo.startsWith("[MODULO]")
                 val isCase = section.titulo.startsWith("[CASO]") ||
                     section.secaoPai.contains("DIAGNOSTICO", ignoreCase = true)
-                val isTutorial = section.titulo.startsWith("[TUTORIAL]") ||
-                    (!isRawScreenDump && !isRawModuleDump)
+                val isChain = section.titulo.startsWith("[CADEIA]")
+                val isTutorial = section.titulo.startsWith("[TUTORIAL]") || !isRawScreenDump
                 val boost = computePriorityBoost(section)
+                val tutCode = extractTutorialCode(section.titulo)
 
                 val text = sanitizeBlockForAi(section)
                 if (text.isEmpty()) continue
@@ -368,8 +564,11 @@ class SolidconRagIndex private constructor(
                             appTag = section.appTag,
                             isTutorial = isTutorial,
                             isTroubleshooting = isCase,
+                            isChain = isChain,
                             isReinforced = section.isReinforced,
-                            priorityBoost = boost
+                            priorityBoost = boost,
+                            sourceBase = section.origem,
+                            tutorialCode = tutCode
                         )
                     )
                 } else {
@@ -394,8 +593,11 @@ class SolidconRagIndex private constructor(
                                     appTag = section.appTag,
                                     isTutorial = isTutorial,
                                     isTroubleshooting = isCase,
+                                    isChain = isChain,
                                     isReinforced = section.isReinforced,
-                                    priorityBoost = boost
+                                    priorityBoost = boost,
+                                    sourceBase = section.origem,
+                                    tutorialCode = tutCode
                                 )
                             )
                         }
@@ -407,17 +609,25 @@ class SolidconRagIndex private constructor(
             return result
         }
 
-        private fun expandQuerySynonyms(tokens: List<String>): List<String> {
-            if (tokens.isEmpty()) return tokens
-            val out = ArrayList<String>(tokens.size + 8)
-            out.addAll(tokens)
-            for (t in tokens) {
-                val syns = STORE_SYNONYMS[t]
-                if (syns != null) {
-                    out.addAll(syns)
+        private fun expandQuery(rawQuery: String): ExpandedQuery {
+            val normalized = normalizeText(rawQuery)
+            val original = tokenizeNormalized(normalized).toSet()
+            val synonyms = LinkedHashSet<String>()
+
+            // 1. Expressões compostas (multi-palavra)
+            for ((phrase, expansions) in PHRASE_SYNONYMS) {
+                if (phrase in normalized) {
+                    synonyms.addAll(expansions)
                 }
             }
-            return out
+
+            // 2. Sinônimos por palavra
+            for (token in original) {
+                STORE_SYNONYMS[token]?.let { synonyms.addAll(it) }
+            }
+
+            synonyms.removeAll(original)
+            return ExpandedQuery(originalTokens = original, synonymTokens = synonyms)
         }
 
         private fun normalizeText(text: String): String {
@@ -425,8 +635,9 @@ class SolidconRagIndex private constructor(
                 .replace(DIACRITICS_REGEX, "")
         }
 
-        private fun tokenize(text: String): List<String> {
-            val normalized = normalizeText(text)
+        private fun tokenize(text: String): List<String> = tokenizeNormalized(normalizeText(text))
+
+        private fun tokenizeNormalized(normalized: String): List<String> {
             return normalized
                 .split(NON_ALNUM_REGEX)
                 .filter { it.length >= 2 && it !in PORTUGUESE_STOPWORDS }
@@ -442,12 +653,34 @@ class SolidconRagIndex private constructor(
                 "nao aplica" in q ||
                 "nao obedece" in q ||
                 "nao consigo" in q ||
+                "nao fecha" in q ||
+                "nao baixa" in q ||
+                "nao bate" in q ||
+                "nao libera" in q ||
                 "barra" in q ||
                 "divergencia" in q ||
                 "rejeitad" in q ||
                 "falh" in q ||
                 "travad" in q ||
+                "preso" in q ||
+                "bloquead" in q ||
                 "problema" in q
+        }
+
+        private fun isIntegrationQuery(query: String): Boolean {
+            val q = normalizeText(query)
+            return "interlig" in q ||
+                "integr" in q ||
+                "cadeia" in q ||
+                "fluxo" in q ||
+                "vai para" in q ||
+                "envia para" in q ||
+                "chega no" in q ||
+                "chega na" in q ||
+                "entre os" in q ||
+                "entre modulos" in q ||
+                "entre apps" in q ||
+                "comunica" in q
         }
     }
 }

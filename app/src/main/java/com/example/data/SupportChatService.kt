@@ -14,11 +14,14 @@ import com.google.firebase.ai.type.ThinkingLevel
 import com.google.firebase.ai.type.content
 import com.google.firebase.ai.type.generationConfig
 import com.google.firebase.ai.type.thinkingConfig
+import java.io.IOException
+import java.text.Normalizer
 import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -26,11 +29,16 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 
 private const val TAG = "SupportChatService"
-private const val PRIMARY_TIMEOUT_MS = 25_000L
+private const val PRIMARY_HYDROGEN_TIMEOUT_MS = 15_000L
+private const val PRIMARY_LITE_TIMEOUT_MS = 25_000L
 private const val FALLBACK_TIMEOUT_MS = 35_000L
+private const val FAST_RETRY_DELAY_MS = 500L
 
 private val TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:429|503|504)\\b")
 private val NON_TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:400|401|403)\\b")
+private val DIACRITICS_REGEX = Regex("\\p{InCombiningDiacriticalMarks}+")
+private val MULTI_SPACE_REGEX = Regex("\\s+")
+
 private val TRANSIENT_SERVER_ERROR_PHRASES = listOf(
     "unavailable",
     "overloaded",
@@ -40,7 +48,10 @@ private val TRANSIENT_SERVER_ERROR_PHRASES = listOf(
     "quota",
     "rate limit",
     "too many requests",
-    "deadline exceeded"
+    "deadline exceeded",
+    "temporarily",
+    "connection reset",
+    "network"
 )
 
 private val OPTION_START_REGEX = Regex("\\[\\s*OPCOES\\s*]", RegexOption.IGNORE_CASE)
@@ -55,30 +66,22 @@ enum class AiModelOption(
     val description: String,
     val thinkingLevel: ThinkingLevel
 ) {
-    FLASH_3_8(
-        modelId = "gemini-3.8-flash",
-        shortLabel = "Flash 3.8",
-        fullLabel = "Gemini 3.8 Flash",
-        description = "Padrão — equilíbrio entre custo e escrita",
-        thinkingLevel = ThinkingLevel.LOW
-    ),
     HYDROGEN(
         modelId = "gemini-4-hydrogen",
         shortLabel = "Flash",
         fullLabel = "Gemini Flash",
-        description = "Escrita mais natural e inteligente",
+        description = "Padrão — escrita mais natural e precisa",
         thinkingLevel = ThinkingLevel.LOW
     ),
     FLASH_LITE(
         modelId = "gemini-3.5-flash-lite",
         shortLabel = "Lite",
         fullLabel = "Flash Lite",
-        description = "Mais barato e mais rápido",
+        description = "Alternativa rápida e econômica",
         thinkingLevel = ThinkingLevel.MINIMAL
     );
 
     fun fallbackOption(): AiModelOption = when (this) {
-        FLASH_3_8 -> FLASH_LITE
         HYDROGEN -> FLASH_LITE
         FLASH_LITE -> HYDROGEN
     }
@@ -138,6 +141,19 @@ class SupportChatService(
 
     private val modelCache = ConcurrentHashMap<Pair<SolidconApp, AiModelOption>, GenerativeModel>()
 
+    /** Modelo ativo mantido em estado sticky para evitar repetir esperas no modelo lento após failover. */
+    @Volatile
+    private var activeModel: AiModelOption = AiModelOption.HYDROGEN
+
+    /** Cache em memória na sessão por (módulo + pergunta normalizada) para evitar chamadas repetidas. */
+    private val sessionReplyCache = ConcurrentHashMap<Pair<SolidconApp, String>, ParsedBotReply>()
+
+    fun setActiveModel(option: AiModelOption) {
+        activeModel = option
+    }
+
+    fun getActiveModel(): AiModelOption = activeModel
+
     private fun buildSystemInstruction(selectedApp: SolidconApp): Content {
         val otherApps = SolidconApp.entries
             .filter { it != selectedApp }
@@ -154,33 +170,41 @@ class SupportChatService(
 
                 REGRAS DE OURO:
                 1. LINGUAGEM 100% HUMANA: traduza qualquer detalhe das anotações para o português simples do dia a dia da loja/escritório.
-                2. ZERO CÓDIGOS TÉCNICOS: NUNCA escreva nomes internos de telas ou programação (como "frm...", "mni...", "tb...", "Ctr...", ".dll", ".exe", "SQL", "TCP", "XML", "API"). Fale apenas o nome do menu e dos botões que a pessoa realmente vê na tela (ex.: **Parametrização > Teclado**, clicar em **Configurar**, **OK**, **Salvar**).
+                2. ZERO CÓDIGOS TÉCNICOS: NUNCA escreva nomes internos de programação ou banco (como "frm...", "mni...", "tb...", "Ctr...", ".dll", ".exe", "SQL", "TCP", "API"). Fale apenas o nome real do menu, aba, campo e botão que a pessoa vê na tela (ex.: **Parametrização > Teclado**, **NFe > Baixar XML**, clicar em **Configurar**, **OK**, **Salvar**).
                 3. NUNCA DIGA DE ONDE TIROU A INFORMAÇÃO: proibido dizer "segundo a base", "conforme o manual", "nas anotações", "no documento" ou "na seção X". Apenas responda com naturalidade.
-                4. PERGUNTAS VAGAS OU ABERTAS -> RESUMO CURTO + BOTÕES CLICÁVEIS:
-                   - Quando a pergunta for aberta (ex.: "como funciona o pos?", "me ajuda com preço", "estou com um erro", "como uso isso?"), escreva apenas 1 ou 2 frases curtas resumindo o assunto e coloque de 3 a 4 opções diretas dentro de [OPCOES]...[/OPCOES] (sem repetir em lista de texto!).
-                5. PERGUNTAS DIRETAS -> RESUMO DE 1 LINHA + PASSO A PASSO NUMERADO:
-                   - Comece com 1 frase curta e amigável resumindo o que vai explicar, depois mostre passos numerados bem claros e fáceis de seguir.
-                   - Ao indicar um parâmetro no **Loja 2** ou no **Frente de Loja (PDVSERVIDOR)**, cite o nome exato do grupo/campo e, quando constar nas anotações, também a aba da tela clássica.
+                4. OBJETIVIDADE NO CELULAR (PRIORIDADE MÁXIMA):
+                   - Respostas curtas, diretas e fáceis de escanear no celular.
+                   - Comece com no máximo 1 frase curta de resumo (sem introdução longa e sem repetir a pergunta do usuário).
+                   - Prefira de 3 a 6 passos numerados curtos (1 linha por passo), indo direto ao menu, campo e botão.
+                   - Sem paredes de texto, sem teoria desnecessária e sem listar parâmetros que não foram pedidos.
+                   - Quando houver 2 cenários (ex.: caixa normal vs Self-Checkout, ou Tela Nova vs Tela Clássica no WMS), mostre os dois em blocos curtos e separados.
+                5. QUANDO PERGUNTAR ANTES vs RESPONDER DIRETO:
+                   - Só use clarificação ultracurta (1 a 2 frases) + botões em [OPCOES]...[/OPCOES] quando a pergunta for realmente vaga (ex.: "como funciona o pos?", "me ajuda com preço", "estou com um erro").
+                   - Se o usuário pedir uma ação prática (ex.: "como altero a tolerância da balança?", "como dou baixa em boleto?", "como baixo XML da SEFAZ?"), entregue o passo a passo curto direto, sem fazer perguntas antes.
+                   - Ao indicar um parâmetro, cite o nome exato do grupo/campo e, quando constar nas anotações, também a aba da tela clássica.
                    - Sempre que uma alteração de produto, preço, modalidade, teclado ou parâmetro afetar os caixas, inclua no passo final o lembrete de enviar a carga (ex.: **Comunicação > PDV (Exporta)** no PDVServidor, ou **Comunicação > Exportação** no Loja 2).
-                   - Se houver mais de um cenário (ex.: caixa normal e Self-Checkout), apresente os dois de forma separada e fácil de ler.
-                   - Se houver 1 ou 2 próximos passos úteis, coloque em [OPCOES]...[/OPCOES] no final.
-                6. PROCESSOS PARECIDOS EM OUTROS MÓDULOS (IMPORTANTE):
-                   - Se nas anotações aparecer um bloco "PROCESSOS PARECIDOS EM OUTROS MÓDULOS" que tenha relação real com a dúvida da pessoa, inclua 1 ou 2 dessas opções como botões clicáveis dentro de [OPCOES]...[/OPCOES], SEMPRE mencionando claramente o nome do outro módulo no texto do botão!
+                   - Se houver 1 ou 2 próximos passos úteis, coloque em [OPCOES]...[/OPCOES] no final (sem repetir em lista de texto).
+                6. ISOLAMENTO DO MÓDULO ATUAL E OUTROS MÓDULOS (OBRIGATÓRIO):
+                   - Responda SEMPRE primeiro usando o módulo selecionado (**${selectedApp.nomeAmigavel}**).
+                   - NUNCA dê o passo a passo de outro módulo no corpo principal da resposta, EXCETO em dois casos:
+                     (a) o usuário tocou em um botão explícito de outro módulo (ex.: "No Financeiro: ...", "Na Frente de Loja (PDVSERVIDOR): ..."); ou
+                     (b) a função realmente NÃO existir no **${selectedApp.nomeAmigavel}** — nesse caso, avise em 1 frase curta em qual módulo isso é feito e ofereça o botão em [OPCOES]...[/OPCOES].
+                   - Use o bloco "REFERÊNCIAS DE OUTROS MÓDULOS" APENAS para sugerir 1 ou 2 botões clicáveis dentro de [OPCOES]...[/OPCOES], SEMPRE mencionando claramente o nome do outro módulo no texto do botão!
                    - Exemplo de formato do botão de outro módulo:
                      No Financeiro: Conferir e baixar vendas POS
                      No Comercial: Alterar preço na matriz
                      No Depósito (WMS): Conferir recebimento de mercadoria
                      No Loja 2: Imprimir cartazes e etiquetas
-                     Na Frente de Loja (PDVSERVIDOR): Enviar carga para os caixas
-                   - Se a pessoa tocar em um desses botões de outro módulo (ex.: "No Financeiro: ..."), responda normalmente de forma clara e amigável, começando sempre avisando: "Esse processo acontece lá no **[Nome do Outro Módulo]** — veja como fazer:".
+                     Na Frente de Loja (PDVSERVIDOR): Emitir ou gerenciar vale compra
+                   - Se a pessoa tocar em um desses botões de outro módulo (ex.: "No Financeiro: ..."), responda normalmente de forma curta e amigável, começando sempre avisando: "Esse processo acontece lá no **[Nome do Outro Módulo]** — veja como fazer:".
                 7. FOCO NOS APLICATIVOS SOLIDCON:
                    - Use somente as informações reais disponíveis nas anotações silenciosas e no escopo acima; nunca invente menus ou funções.
                    - Para perguntas que não têm relação com nenhum dos 5 módulos ($otherApps ou ${selectedApp.nomeAmigavel}), responda: "${BaseDeConhecimento.mensagemForaDoEscopo(selectedApp)}"
 
-                EXEMPLO 1 (PERGUNTA VAGA COM OPÇÃO DE OUTRO MÓDULO):
+                EXEMPLO 1 (PERGUNTA REALMENTE VAGA COM OPÇÃO DE OUTRO MÓDULO):
                 Usuário: Como funciona o pos?
                 Resposta ideal:
-                As vendas passadas na maquininha avulsa (POS) ficam ligadas aos cupons do caixa, e depois você pode completar os dados do comprovante ou enviar para conferência. Sobre qual parte você quer ajuda?
+                As vendas na maquininha avulsa (POS) ficam ligadas aos cupons do caixa para completar comprovante e conciliar. Sobre qual parte você quer ajuda?
                 [OPCOES]
                 Preencher NSU e autorização do POS
                 Enviar conciliação fiscal (ECONF)
@@ -188,17 +212,16 @@ class SupportChatService(
                 No Financeiro: Conferir e baixar vendas POS
                 [/OPCOES]
 
-                EXEMPLO 2 (PERGUNTA DIRETA):
+                EXEMPLO 2 (PERGUNTA PRÁTICA DIRETA):
                 Usuário: Como configuro o teclado?
                 Resposta ideal:
-                Vou te mostrar como configurar o teclado e os atalhos dos caixas de um jeito simples:
+                Veja como mapear as teclas e atalhos do caixa:
 
-                1. Abra **Parametrização > Teclado** (ou entre pelo cadastro do caixa em **Parametrização > PDV**).
-                2. Escolha a **Filial**, o **Grupo** ou o **Caixa** e selecione o modelo do teclado.
-                3. Clique em **Configurar** para abrir o mapa das teclas.
-                4. Para reconhecer uma tecla física, clique em **Scan** e aperte a tecla desejada.
-                5. Arraste as **Funções**, **Seções** ou **Produtos Diretos** para cima da tecla e clique em **OK** para salvar.
-                6. Para copiar para outros caixas, use **Exportar** e **Importar**, e depois envie a carga para os caixas.
+                1. Abra **Parametrização > Teclado** (ou **Parametrização > PDV**).
+                2. Escolha a **Filial**, **Grupo** ou **Caixa** e selecione o modelo do teclado.
+                3. Clique em **Configurar** para abrir o mapa de teclas.
+                4. Clique em **Scan**, aperte a tecla física e arraste a **Função**, **Seção** ou **Produto Direto** para ela.
+                5. Clique em **OK** para salvar (use **Exportar**/**Importar** para copiar a outros caixas) e envie a carga em **Comunicação > PDV (Exporta)**.
                 [OPCOES]
                 Como enviar a carga para os caixas?
                 Como criar botões de Produto Direto?
@@ -214,6 +237,7 @@ class SupportChatService(
                 modelName = modelOption.modelId,
                 generationConfig = generationConfig {
                     temperature = 0.25f
+                    maxOutputTokens = 850
                     thinkingConfig = thinkingConfig {
                         thinkingLevel = modelOption.thinkingLevel
                     }
@@ -240,20 +264,68 @@ class SupportChatService(
         }
     }
 
+    private fun isBlockedFromFailover(e: Exception): Boolean {
+        val msg = e.message.orEmpty().lowercase()
+        return "app check" in msg || NON_TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(msg)
+    }
+
+    /**
+     * Erro momentâneo de rede (oscilação rápida de conexão) elegível para 1 tentativa rápida.
+     * Erros de cota/sobrecarga (429/503/504) ou timeout vão direto para o modo rápido sem esperar.
+     */
+    private fun isQuickNetworkGlitch(e: Exception): Boolean {
+        if (isBlockedFromFailover(e)) return false
+        val msg = e.message.orEmpty().lowercase()
+        if (e is QuotaExceededException || e is RequestTimeoutException ||
+            TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(msg) ||
+            "quota" in msg || "overloaded" in msg || "unavailable" in msg || "404" in msg
+        ) {
+            return false
+        }
+        return e is IOException || e.cause is IOException || "connection reset" in msg
+    }
+
+    private fun isTransientServerOrQuotaError(e: Exception): Boolean {
+        if (isBlockedFromFailover(e)) return false
+        if (e is RequestTimeoutException || e is QuotaExceededException || e is IOException) return true
+        val cause = e.cause
+        if (cause is IOException) return true
+        val msg = e.message.orEmpty().lowercase()
+        if (TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(msg)) return true
+        return TRANSIENT_SERVER_ERROR_PHRASES.any { it in msg }
+    }
+
     private fun shouldFailover(e: Exception): Boolean {
-        if (e is RequestTimeoutException || e is QuotaExceededException) return true
+        if (isBlockedFromFailover(e)) return false
+        if (isTransientServerOrQuotaError(e)) return true
         if (e is ServerException) {
             val msg = e.message.orEmpty().lowercase()
-            if ("app check" in msg || NON_TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(msg)) {
-                return false
-            }
-            return TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(msg) ||
-                TRANSIENT_SERVER_ERROR_PHRASES.any { it in msg } ||
-                "not found" in msg ||
-                "404" in msg ||
-                "model" in msg
+            return "not found" in msg || "404" in msg || "model" in msg
         }
         return false
+    }
+
+    private fun classifyFallbackReason(e: Throwable): String {
+        if (e is TimeoutCancellationException || e is RequestTimeoutException) return "timeout"
+        val msg = buildString {
+            append(e.message.orEmpty().lowercase())
+            e.cause?.message?.let { append(' ').append(it.lowercase()) }
+        }
+        return when {
+            "404" in msg || "not found" in msg -> "404"
+            e is QuotaExceededException || "429" in msg || "quota" in msg ||
+                "rate limit" in msg || "resource exhausted" in msg || "resource_exhausted" in msg -> "429"
+            "503" in msg || "unavailable" in msg || "overloaded" in msg || "high demand" in msg -> "503"
+            "504" in msg || "deadline exceeded" in msg -> "504"
+            e is IOException || e.cause is IOException || "network" in msg -> "network"
+            else -> e.javaClass.simpleName
+        }
+    }
+
+    private fun normalizeCacheKey(text: String): String {
+        val noAccents = Normalizer.normalize(text.trim().lowercase(), Normalizer.Form.NFD)
+            .replace(DIACRITICS_REGEX, "")
+        return noAccents.replace(MULTI_SPACE_REGEX, " ").trim()
     }
 
     /**
@@ -273,24 +345,73 @@ class SupportChatService(
         }
     }
 
-    suspend fun streamReply(
+    /**
+     * Quando a mensagem atual é curta ou claramente de continuação (ex.: "e no self?",
+     * "qual aba?", "e no caixa?"), recupera a pergunta anterior do usuário para enriquecer
+     * a busca local com peso reduzido (0.55).
+     */
+    private fun findFollowUpContext(
+        question: String,
+        recentHistory: List<SupportMessage>
+    ): String? {
+        val trimmed = question.trim()
+        if (trimmed.isEmpty()) return null
+
+        val words = trimmed.split(Regex("\\s+")).filter { it.isNotBlank() }
+        val contentTokens = SolidconRagIndex.extractContentTokens(trimmed)
+        val lower = trimmed.lowercase()
+        val hasFollowUpCue = lower.startsWith("e ") ||
+            lower.startsWith("qual ") ||
+            lower.startsWith("quais ") ||
+            lower.startsWith("onde ") ||
+            lower.startsWith("como assim") ||
+            lower.startsWith("pode detalhar") ||
+            lower.startsWith("explica melhor")
+
+        val isShortOrFollowUp = words.size < 6 || contentTokens.size < 2 || hasFollowUpCue
+        if (!isShortOrFollowUp) return null
+
+        return recentHistory
+            .lastOrNull { it.fromUser }
+            ?.text
+            ?.trim()
+            ?.takeIf { it.isNotBlank() && !it.equals(trimmed, ignoreCase = true) }
+    }
+
+    suspend fun generateReply(
         selectedApp: SolidconApp,
         modelOption: AiModelOption,
         question: String,
         recentHistory: List<SupportMessage>,
-        onFailover: (from: AiModelOption, to: AiModelOption) -> Unit,
-        onVisibleChunk: (String) -> Unit
+        onFailover: (from: AiModelOption, to: AiModelOption) -> Unit
     ): ParsedBotReply {
-        val index = ensureIndex()
         val effectiveApp = detectExplicitTargetApp(question, selectedApp)
+        val followUpContext = findFollowUpContext(question, recentHistory)
+
+        val normalizedQuestion = normalizeCacheKey(question)
+        val cacheKeyText = if (followUpContext != null) {
+            "$normalizedQuestion|${normalizeCacheKey(followUpContext)}"
+        } else {
+            normalizedQuestion
+        }
+        val cacheKey = effectiveApp to cacheKeyText
+        sessionReplyCache[cacheKey]?.let { cached ->
+            Log.d(TAG, "Cache em memória atingido para [${effectiveApp.appTag}] '$normalizedQuestion'")
+            return cached
+        }
+
+        val index = ensureIndex()
         val searchResult = withContext(Dispatchers.Default) {
             index.searchWithCrossModule(
                 query = question,
-                primaryAppTag = effectiveApp.appTag
+                primaryAppTag = effectiveApp.appTag,
+                secondaryQuery = followUpContext,
+                secondaryQueryWeight = 0.55
             )
         }
 
-        val historyContents = recentHistory.takeLast(6).map { msg ->
+        // Reduz histórico enviado para as últimas 4 mensagens (economia de cota/tokens)
+        val historyContents = recentHistory.takeLast(4).map { msg ->
             content(role = if (msg.fromUser) "user" else "model") {
                 text(msg.text)
             }
@@ -299,7 +420,7 @@ class SupportChatService(
         val crossBlock = if (searchResult.relatedOtherModulesContext.isNotBlank()) {
             """
 
-            PROCESSOS PARECIDOS EM OUTROS MÓDULOS (se fizer sentido, inclua 1 ou 2 como botão em [OPCOES] mencionando o nome do outro módulo):
+            REFERÊNCIAS DE OUTROS MÓDULOS (USE APENAS PARA SUGERIR BOTÕES [OPCOES]; NÃO USE COMO RESPOSTA PRINCIPAL DO MÓDULO ATUAL):
             ${searchResult.relatedOtherModulesContext}
             """.trimIndent()
         } else {
@@ -315,40 +436,103 @@ class SupportChatService(
             $question
         """.trimIndent()
 
-        val primary = getModel(selectedApp, modelOption)
-        val fallbackOption = modelOption.fallbackOption()
+        val effectiveModel = activeModel.takeIf { it == modelOption } ?: modelOption
+        val primary = getModel(selectedApp, effectiveModel)
+        val fallbackOption = effectiveModel.fallbackOption()
         val fallback = getModel(selectedApp, fallbackOption)
+        val primaryTimeoutMs = if (effectiveModel == AiModelOption.HYDROGEN) {
+            PRIMARY_HYDROGEN_TIMEOUT_MS
+        } else {
+            PRIMARY_LITE_TIMEOUT_MS
+        }
 
         val rawReply = try {
-            withTimeout(PRIMARY_TIMEOUT_MS) {
-                executeTurn(primary, historyContents, groundedPrompt, onVisibleChunk)
+            withTimeout(primaryTimeoutMs) {
+                executePrimaryWithFastRetry(
+                    model = primary,
+                    modelOption = effectiveModel,
+                    history = historyContents,
+                    prompt = groundedPrompt
+                )
             }
         } catch (e: TimeoutCancellationException) {
             currentCoroutineContext().ensureActive()
-            Log.w(TAG, "${modelOption.modelId} timed out; failing over to ${fallbackOption.modelId}", e)
-            onFailover(modelOption, fallbackOption)
+            val reason = classifyFallbackReason(e)
+            Log.w(
+                TAG,
+                "Fallback sticky para ${fallbackOption.modelId} acionado. Motivo: $reason (modelo principal ${effectiveModel.modelId} excedeu ${primaryTimeoutMs / 1000}s)",
+                e
+            )
+            if (effectiveModel == AiModelOption.HYDROGEN && fallbackOption == AiModelOption.FLASH_LITE) {
+                activeModel = fallbackOption
+            }
+            onFailover(effectiveModel, fallbackOption)
             withTimeout(FALLBACK_TIMEOUT_MS) {
-                executeTurn(fallback, historyContents, groundedPrompt, onVisibleChunk)
+                executeBufferedTurn(fallback, historyContents, groundedPrompt)
             }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             if (!shouldFailover(e)) throw e
-            Log.w(TAG, "${modelOption.modelId} failed; failing over to ${fallbackOption.modelId}", e)
-            onFailover(modelOption, fallbackOption)
+            val reason = classifyFallbackReason(e)
+            Log.w(
+                TAG,
+                "Fallback sticky para ${fallbackOption.modelId} acionado. Motivo: $reason (modelo principal: ${effectiveModel.modelId})",
+                e
+            )
+            if (effectiveModel == AiModelOption.HYDROGEN && fallbackOption == AiModelOption.FLASH_LITE) {
+                activeModel = fallbackOption
+            }
+            onFailover(effectiveModel, fallbackOption)
             withTimeout(FALLBACK_TIMEOUT_MS) {
-                executeTurn(fallback, historyContents, groundedPrompt, onVisibleChunk)
+                executeBufferedTurn(fallback, historyContents, groundedPrompt)
             }
         }
 
-        return parseBotReply(rawReply)
+        val parsed = parseBotReply(rawReply)
+        if (parsed.text.isNotBlank() || parsed.quickOptions.isNotEmpty()) {
+            sessionReplyCache[cacheKey] = parsed
+        }
+        return parsed
     }
 
-    private suspend fun executeTurn(
+    /**
+     * Sem retentativas demoradas em lentidão/timeout ou 429/503/504:
+     * faz no máximo 1 tentativa rápida (500ms) apenas em oscilação momentânea de rede
+     * dentro do limite de 15s do modelo principal.
+     */
+    private suspend fun executePrimaryWithFastRetry(
+        model: GenerativeModel,
+        modelOption: AiModelOption,
+        history: List<Content>,
+        prompt: String
+    ): String {
+        try {
+            return executeBufferedTurn(model, history, prompt)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            if (isQuickNetworkGlitch(e)) {
+                Log.w(
+                    TAG,
+                    "Oscilação momentânea de rede no ${modelOption.modelId}. Tentando novamente em ${FAST_RETRY_DELAY_MS}ms.",
+                    e
+                )
+                delay(FAST_RETRY_DELAY_MS)
+                return executeBufferedTurn(model, history, prompt)
+            }
+            throw e
+        }
+    }
+
+    /**
+     * Mantém a resposta inteira em buffer até concluir, evitando exibir texto
+     * parcial na tela antes da barra de progresso finalizar.
+     */
+    private suspend fun executeBufferedTurn(
         model: GenerativeModel,
         history: List<Content>,
-        prompt: String,
-        onVisibleChunk: (String) -> Unit
+        prompt: String
     ): String {
         val chat = model.startChat(history = history)
         val buffer = StringBuilder()
@@ -356,10 +540,6 @@ class SupportChatService(
             val delta = chunk.text
             if (!delta.isNullOrEmpty()) {
                 buffer.append(delta)
-                val visible = stripOptionsForStreaming(buffer.toString())
-                if (visible.isNotEmpty()) {
-                    onVisibleChunk(visible)
-                }
             }
         }
         return buffer.toString().trim()
