@@ -436,6 +436,9 @@ class SupportChatService(
             $question
         """.trimIndent()
 
+        // Pré-aquece o token App Check uma única vez para evitar múltiplas tentativas e capturar eventual erro real
+        com.example.firebase.prefetchAppCheckTokenOnce()
+
         val effectiveModel = activeModel.takeIf { it == modelOption } ?: modelOption
         val primary = getModel(selectedApp, effectiveModel)
         val fallbackOption = effectiveModel.fallbackOption()
